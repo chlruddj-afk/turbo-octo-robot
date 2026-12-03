@@ -2883,8 +2883,8 @@ function drawChart() {
         ctx.fillStyle = "rgba(79,191,160,.72)";
         ctx.font = "8.5px " + font;
         ctx.textAlign = "left";
-        ctx.textBaseline = "bottom";
-        ctx.fillText("소파동", bx0 + 3, yTop - 2);
+        ctx.textBaseline = "top";
+        ctx.fillText("소파동", bx0 + 3, yBot + 2);
       }
     }
     if (zn) {
@@ -3055,11 +3055,15 @@ function drawChart() {
       const txt = "R:R 1 : " + wv.rr1.toFixed(1) + (wv.rr2 != null ? " (2차 " + wv.rr2.toFixed(1) + ")" : "");
       ctx.font = "9px " + font;
       const w2 = ctx.measureText(txt).width;
+      /* 아래쪽 왼쪽이 비어 있으면 거기에, 손절 라벨과 겹치면 오른쪽으로 */
+      const by = padT + priceH - 18;
+      const clash = wv.stop && Math.abs(yOf(wv.stop) - (by + 7)) < 22;
+      const bx = clash ? Math.max(padL + 2, padL + plotW - w2 - 10) : padL + 2;
       ctx.fillStyle = "rgba(79,191,160,.12)";
-      ctx.fillRect(padL + 2, padT + 1, w2 + 8, 14);
+      ctx.fillRect(bx, by, w2 + 8, 14);
       ctx.fillStyle = "#4fbfa0";
       ctx.textAlign = "left";
-      ctx.fillText(txt, padL + 6, padT + 8);
+      ctx.fillText(txt, bx + 4, by + 7);
     }
   }
 
