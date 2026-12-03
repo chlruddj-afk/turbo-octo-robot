@@ -4643,7 +4643,9 @@ document.addEventListener("click", (ev) => {
     const bars = chartState.data || [];
     if (hint && bars.length) {
       const win = bars.slice(Math.max(0, bars.length - d));
-      hint.textContent = "최근 " + win.length + "거래일 · " + win[0].d + " ~ " + win[win.length - 1].d + " · 종가 " + won(win[win.length - 1].c) + "원";
+      const wv2 = chartState.wave;
+      hint.textContent = "최근 " + win.length + "거래일 · " + win[0].d + " ~ " + win[win.length - 1].d + " · 종가 " + won(win[win.length - 1].c) + "원" +
+        (wv2 && wv2.ok && wv2.rr1 != null ? " · R:R 1 : " + wv2.rr1.toFixed(1) + (wv2.rr2 != null ? " / " + wv2.rr2.toFixed(1) : "") : "");
     }
     chartState.hover = null;
     const tip2 = document.getElementById("chartTip"); if (tip2) tip2.classList.add("hidden");
