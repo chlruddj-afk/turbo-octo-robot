@@ -833,7 +833,7 @@ const SHEET_ID = "1NSHukx0xs_ZO3bYTXz4TDIFvjOaxsUkjdIyjsVK_MN8";
 const SHEET_URL = "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/edit";
 const CSV_PRIMARY = "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/gviz/tq?tqx=out:csv";
 const CSV_BACKUP  = "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/export?format=csv";
-const APP_VERSION = "1.12.1";
+const APP_VERSION = "1.13.0";
 const MARKET_CSV = "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/gviz/tq?sheet=" + encodeURIComponent("시장지표") + "&tqx=out:csv";
 const JOURNAL_CSV = "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/gviz/tq?sheet=" + encodeURIComponent("매매일지") + "&tqx=out:csv";
 const LS = {
@@ -2093,6 +2093,270 @@ function volCalc(r) {
            trend: trend, tri: tri, ma20: ma20, ma60: ma60, ma224: ma224, low60: low60, dev224: dev224 };
 }
 
+/* ══════════ v1.13.0 🌊 파동 비례 손절·목표 · 매물대 찌름 ══════════
+   2026-12-03 주식단테 쇼츠 3편(2Zp0rWD6Kvs · N5tpJ1n9BKg · W0pE0OhP6tU) 기준.
+   · 소파동 = 박스 위아래 15% 이하, 중파동 = 그 소파동이 모여 30% 이상.
+     종목마다 파동 크기가 달라서(삼성전자 10~15%, 변동성주 30~100%) 차트데이터 120봉으로 종목별 폭을 잰다.
+   · 소파동 상단을 갭·강한 양봉으로 뚫는 '소파동 갭돌파'를 같이 본다.
+   · 손절은 소파동 박스 하단(지지) 아래, −7%는 손실 상한선으로 그대로 둔다.
+     목표는 소파동 박스 높이만큼 위(1차)와 중파동 상단(2차), 수익비 R:R을 현재가 기준으로 계산한다.
+   · 매물대 찌름: 앞 매물대를 절반 이상 찌르고 내려온 윗꼬리 = 매물 소화,
+     닿지도 못하고 밑에서 빠진 윗꼬리 = 매물이 그대로 살아 있음.
+   시트 열(A1:AL)은 그대로고 차트데이터만 쓴다. */
+const waveCache = new Map();
+function waveOf(r) {
+  const key = [r.code, r.price, chartState.fetchedAt || 0].join("|");
+  const hit = waveCache.get(key);
+  if (hit) return hit;
+  const v = waveCalc(r);
+  waveCache.set(key, v);
+  return v;
+}
+function waveCalc(r) {
+  const none = { ok: false, swingPct: null, kind: "", boxLo: null, boxHi: null, boxPct: null, bi0: 0, bi1: 0,
+                 boxDate: "", midPct: null, midHi: null, midLo: null, midOk: false,
+                 stop: null, stopPct: null, stop7: null, stopSrc: "", refOpen: null, refDate: null,
+                 target1: null, target1Pct: null, target2: null, target2Pct: null,
+                 rr1: null, rr2: null, gap: null, price: null, note: "" };
+  const bars = barsFor(r);
+  if (!bars || bars.length < 40) return none;
+  const n = bars.length, last = bars[n - 1];
+  const price = (r.price != null && r.price > 0) ? r.price : last.c;
+  if (!price) return none;
+  const H = (b) => (b.h == null ? b.c : b.h);
+  const L = (b) => (b.l == null ? b.c : b.l);
+  const round = (v) => (v == null ? null : v >= 1000 ? Math.round(v / 10) * 10 : Math.round(v));
+
+  /* ① 종목별 소파동 폭 — 최근 120봉 20봉 박스 변동폭의 중앙값 */
+  const ranges = [];
+  for (let i = Math.max(19, n - 120); i < n; i++) {
+    let hi = -Infinity, lo = Infinity;
+    for (let k = i - 19; k <= i; k++) { const h = H(bars[k]), l = L(bars[k]); if (h > hi) hi = h; if (l < lo) lo = l; }
+    if (lo > 0 && isFinite(hi)) ranges.push((hi - lo) / lo * 100);
+  }
+  if (!ranges.length) return none;
+  ranges.sort((a, b) => a - b);
+  const median = ranges[Math.floor(ranges.length / 2)];
+  const swingPct = clamp(median, 5, 60);
+  const kind = swingPct <= 10 ? "안정주형(10% 이하)" : swingPct <= 15 ? "표준형(10~15%)"
+    : swingPct <= 25 ? "변동성형(15~25%)" : "고변동형(25% 이상)";
+
+  /* ② 직전 소파동 박스 — 오늘을 뺀 최근 45봉 안 15~25봉 중, 폭이 이 종목 파동 안에 드는 가장 최근 박스 */
+  const boxMax = Math.max(18, swingPct * 1.5);
+  let box = null;
+  for (let end = n - 4; end >= Math.max(14, n - 45) && !box; end--) {
+    for (let w = 15; w <= 25 && !box; w += 5) {
+      let hi = -Infinity, lo = Infinity;
+      for (let k = end - w + 1; k <= end; k++) { const h = H(bars[k]), l = L(bars[k]); if (h > hi) hi = h; if (l < lo) lo = l; }
+      if (!(lo > 0) || !isFinite(hi)) continue;
+      const rng = (hi - lo) / lo * 100;
+      if (rng > boxMax) continue;
+      if (price > hi * 1.25 || price < lo * 0.97) continue;
+      box = { lo: lo, hi: hi, rng: rng, i0: end - w + 1, i1: end };
+    }
+  }
+  if (!box) {
+    let hi = -Infinity, lo = Infinity;
+    for (let k = Math.max(0, n - 20); k < n; k++) { const h = H(bars[k]), l = L(bars[k]); if (h > hi) hi = h; if (l < lo) lo = l; }
+    if (!(lo > 0) || !isFinite(hi)) return none;
+    box = { lo: lo, hi: hi, rng: (hi - lo) / lo * 100, i0: Math.max(0, n - 20), i1: n - 1 };
+  }
+
+  /* ③ 중파동 — 최근 120봉 고저가 30% 이상이면 중파동 진행 */
+  let midHi = -Infinity, midLo = Infinity;
+  for (let i = Math.max(0, n - 120); i < n; i++) { const h = H(bars[i]), l = L(bars[i]); if (h > midHi) midHi = h; if (l < midLo) midLo = l; }
+  const midPct = (midHi > 0 && midLo > 0) ? (midHi - midLo) / midLo * 100 : null;
+  const midOk = midPct != null && midPct >= 30;
+
+  /* ④ 손절 — 소파동 박스 하단(지지) 아래 1.5%, −7%를 넘기지 않는다 */
+  const rawStop = box.lo * 0.985;
+  const stop7 = price * 0.93;
+  const capped = rawStop < stop7;
+  const stop = round(Math.max(rawStop, stop7));
+  const stopPct = (stop - price) / price * 100;
+  const stopSrc = capped ? "−7% 상한" : "소파동 하단 지지";
+
+  /* 기준봉 시가 — 최근 5봉 안 강한 양봉(몸통 2.5% 이상)이면 그 시가를 손절 후보로 같이 보여준다 */
+  let refOpen = null, refDate = null;
+  for (let i = Math.max(0, n - 5); i < n; i++) {
+    const b = bars[i];
+    if (b.o > 0 && b.c > b.o && (b.c - b.o) / b.o * 100 >= 2.5) { refOpen = b.o; refDate = b.d; }
+  }
+
+  /* ⑤ 목표 — 1차는 소파동 박스 높이만큼 위, 2차는 중파동 상단(없으면 박스 1.5개) */
+  const boxH = box.hi - box.lo;
+  let target1 = round(price + boxH);
+  if (target1 <= price) target1 = round(price * 1.03);
+  let target2 = null;
+  if (midHi > target1 * 1.01 && midHi <= price * 1.45) target2 = round(midHi);
+  else target2 = round(target1 + boxH * 0.5);
+  if (target2 <= target1) target2 = round(target1 * 1.05);
+  const risk = price - stop;
+  const rr1 = risk > 0 ? (target1 - price) / risk : null;
+  const rr2 = risk > 0 ? (target2 - price) / risk : null;
+
+  /* ⑥ 소파동 갭돌파 — 최근 10봉 안 직전 20봉 고점(소파동 상단)을 갭·강한 양봉으로 돌파 */
+  let gap = null;
+  for (let i = Math.max(20, n - 10); i < n; i++) {
+    const b = bars[i];
+    let ph = -Infinity, av = 0;
+    for (let k = i - 20; k < i; k++) { const h = H(bars[k]); if (h > ph) ph = h; av += (bars[k].v || 0); }
+    av = av / 20;
+    if (!(ph > 0)) continue;
+    const gapUp = b.o > ph * 1.005;
+    const bodyPct = b.o > 0 ? (b.c - b.o) / b.o * 100 : 0;
+    const strongUp = b.c > ph && bodyPct >= 2.5 && av > 0 && (b.v || 0) >= av * 1.5;
+    if ((gapUp || strongUp) && b.c > b.o) {
+      gap = { ok: true, date: b.d, i: i, prevHi: ph, gapPct: (b.o - ph) / ph * 100, bodyPct: bodyPct,
+              volRatio: av > 0 ? (b.v || 0) / av : null, kind: gapUp ? "갭" : "장대양봉", held: price >= ph };
+    }
+  }
+
+  const bits = [];
+  bits.push("소파동 " + fx(swingPct, 1) + "%(" + kind + ")");
+  bits.push("지금 박스 " + won(box.lo) + "~" + won(box.hi) + "원(" + fx(box.rng, 1) + "%)");
+  if (gap) bits.push(String(gap.date).slice(5) + " " + gap.kind + "으로 소파동 상단(" + won(gap.prevHi) + "원) 돌파" + (gap.held ? " 유지" : " 뒤 밀림"));
+  return { ok: true, swingPct: swingPct, kind: kind, boxLo: box.lo, boxHi: box.hi, boxPct: box.rng,
+           bi0: box.i0, bi1: box.i1, boxDate: String(bars[box.i1].d).slice(5),
+           midPct: midPct, midHi: midHi, midLo: midLo, midOk: midOk,
+           stop: stop, stopPct: stopPct, stop7: round(stop7), stopSrc: stopSrc, refOpen: refOpen, refDate: refDate,
+           target1: target1, target1Pct: (target1 - price) / price * 100,
+           target2: target2, target2Pct: (target2 - price) / price * 100,
+           rr1: rr1, rr2: rr2, gap: gap, price: price, note: bits.join(" · ") + "." };
+}
+
+/* ── 매물대 찌름 — 앞 매물대(직전 박스 상단)를 절반 이상 찌른 윗꼬리인지 판정 ── */
+const zoneCache = new Map();
+function zoneOf(r) {
+  const key = [r.code, r.price, chartState.fetchedAt || 0].join("|");
+  const hit = zoneCache.get(key);
+  if (hit) return hit;
+  const v = zoneCalc(r);
+  zoneCache.set(key, v);
+  return v;
+}
+function zoneCalc(r) {
+  const none = { ok: false, top: null, bot: null, height: null, topDate: null, topI: 0,
+                 wicks: [], best: null, absorb: 0, fail: 0, freshAbs: null, pierce224: null, note: "" };
+  const bars = barsFor(r);
+  if (!bars || bars.length < 40) return none;
+  const n = bars.length, last = bars[n - 1];
+  const price = (r.price != null && r.price > 0) ? r.price : last.c;
+  if (!price) return none;
+  const H = (b) => (b.h == null ? b.c : b.h);
+  const L = (b) => (b.l == null ? b.c : b.l);
+  const wv = waveOf(r);
+  const swingPct = wv.swingPct || 12;
+
+  /* 직전 매물대 — 최근 80봉 중 최근 6봉을 뺀 구간의 고점(저항), 그 주변 21봉 박스가 매물대 높이 */
+  let top = -Infinity, topI = -1;
+  for (let i = Math.max(0, n - 80); i <= n - 7; i++) { const h = H(bars[i]); if (h > top) { top = h; topI = i; } }
+  if (!(top > 0) || topI < 0) return none;
+  let bot = Infinity;
+  for (let k = Math.max(0, topI - 10); k <= Math.min(n - 1, topI + 10); k++) { const l = L(bars[k]); if (l < bot) bot = l; }
+  if (!(bot > 0) || bot >= top) bot = top * (1 - swingPct / 100);
+  if ((top - bot) / top * 100 > swingPct * 1.6) bot = top * (1 - swingPct / 100);
+  const height = (top - bot) / top * 100;
+
+  /* 최근 20봉 윗꼬리 — 봉 위쪽 30% 이상이 꼬리이고, 매물대 안으로 들어온 비율(pen)로 소화/미달을 가른다 */
+  const list = [];
+  const near = price <= top * 1.03;
+  if (near) {
+    for (let i = Math.max(1, n - 20); i < n; i++) {
+      const b = bars[i];
+      const hi = H(b), o = b.o, c = b.c;
+      const bodyTop = Math.max(o, c);
+      const wick = hi - bodyTop;
+      const body = Math.abs(c - o);
+      const rng = Math.max(hi - L(b), 0.0001);
+      if (!(wick > 0) || wick < Math.max(body * 1.2, c * 0.012) || wick / rng < 0.3) continue;
+      const pen = (hi - bot) / (top - bot);
+      const p224 = b.m224 != null ? (hi >= b.m224 * 1.002 ? (c < b.m224 ? "pierce" : "above") : "below") : null;
+      list.push({ i: i, d: b.d, high: hi, pen: pen, wickPct: wick / c * 100,
+                  type: pen >= 1 ? "break" : pen >= 0.5 ? "absorb" : pen > 0 ? "touch" : "none", p224: p224 });
+    }
+  }
+  const absorb = list.filter(w => w.type === "absorb" || w.type === "break").length;
+  const fail = list.filter(w => w.type === "none").length;
+  const best = list.filter(w => w.type !== "none").sort((a, b) => b.pen - a.pen)[0] || list[list.length - 1] || null;
+  const recent = list.filter(w => w.i >= n - 10);
+  const freshAbs = recent.filter(w => w.type === "absorb" || w.type === "break").pop() || null;
+  const pierce224 = list.filter(w => w.p224 === "pierce").pop() || null;
+  const bits = [];
+  bits.push("앞 매물대 " + won(bot) + "~" + won(top) + "원(" + String(bars[topI].d).slice(5) + " 고점, 높이 " + fx(height, 1) + "%)");
+  if (!near) bits.push("지금은 매물대 위로 올라와 지지로 바뀐 자리 — 윗꼬리 찌름 판정은 보류");
+  else if (freshAbs) bits.push(String(freshAbs.d).slice(5) + " 윗꼬리가 " + Math.round(Math.min(1, freshAbs.pen) * 100) + "% 찔러 매물 소화");
+  else if (best && best.type === "none") bits.push(String(best.d).slice(5) + " 윗꼬리는 매물대 하단에도 못 닿음");
+  if (pierce224) bits.push(String(pierce224.d).slice(5) + " 224선을 찔렀다 내려온 윗꼬리");
+  return { ok: true, top: top, bot: bot, height: height, topDate: bars[topI].d, topI: topI,
+           wicks: list, best: best, absorb: absorb, fail: fail, freshAbs: freshAbs, pierce224: pierce224,
+           near: near, inside: price >= bot && price <= top, note: bits.join(" · ") + "." };
+}
+function zoneHTML(zn) {
+  if (!zn || !zn.ok || !zn.top) return "🪨 매물대 판정에 쓸 봉이 부족해.";
+  const top = won(zn.top), bot = won(zn.bot);
+  if (!zn.near) return "🪨 앞 매물대 " + bot + "~" + top + "원 — 지금은 그 위로 올라와 지지로 바뀐 자리야. 찌름 판정 없이 지지 여부만 봐.";
+  if (!zn.wicks.length) return "🪨 앞 매물대 " + bot + "~" + top + "원 — 최근 20봉에 이 매물대를 찌른 윗꼬리가 없어.";
+  const a = zn.freshAbs, best = zn.best;
+  let s = "🪨 앞 매물대 " + bot + "~" + top + "원(" + String(zn.topDate).slice(5) + " 고점) — " +
+    (zn.inside ? "지금 매물대 안에 있어. 상단을 뚫고 올라가는지가 관건이야. " : "");
+  if (a) {
+    s += String(a.d).slice(5) + " 윗꼬리가 매물대를 " + Math.round(Math.min(1, a.pen) * 100) + "% 찔렀다 내려왔어. " +
+      "절반 이상 찔렀다 빠지면 안쪽 매물을 소화한 자리라, 눌림목이 나오면 돌파 확률이 높아져.";
+  } else if (best && best.type === "none") {
+    s += String(best.d).slice(5) + " 윗꼬리는 매물대 하단(" + bot + "원)에도 닿지 못하고 밑에서 빠졌어(찌른 정도 " +
+      Math.max(0, Math.round(best.pen * 100)) + "%). 매물이 그대로 살아 있어서 다시 올려도 막히기 쉬운 자리야.";
+  } else if (best) {
+    s += String(best.d).slice(5) + " 윗꼬리가 매물대를 " + Math.round(Math.max(0, Math.min(1, best.pen)) * 100) +
+      "%만 찔렀어 — 절반에 못 미쳐 매물 소화로 보기 어려워.";
+  }
+  if (zn.pierce224) s += " " + String(zn.pierce224.d).slice(5) + "에는 224선을 찌렀다 내려온 윗꼬리도 있었어.";
+  return s;
+}
+
+/* 상세 화면 — 파동 비례 손절·목표 카드 */
+function waveCardHTML(r) {
+  const wv = waveOf(r);
+  const zn = zoneOf(r);
+  const head = '<div class="card" style="margin:12px 0">' +
+    '<h3>🌊 파동 비례 손절·목표</h3>' +
+    '<p class="hint">종목마다 파동 크기가 달라 — 최근 120봉으로 이 종목의 소파동 폭을 재고, 그 폭에 비례해 손절선·목표가·수익비를 잡아. −7%는 손실 상한선으로 그대로 둬.</p>';
+  if (!wv.ok) {
+    return head + '<div class="note">차트데이터가 40봉보다 적어 파동 폭을 재지 못했어. 시트 `차트데이터`에 일봉이 쌓이면 자동으로 계산돼.</div></div>';
+  }
+  const risk = wv.price - wv.stop;
+  const rrTxt = wv.rr1 == null ? "—" : "1 : " + wv.rr1.toFixed(1);
+  const rr2Txt = wv.rr2 == null ? "" : " · 2차 1 : " + wv.rr2.toFixed(1);
+  const midTxt = wv.midOk ? "중파동 진행(" + fx(wv.midPct, 1) + "%)" : "아직 소파동(" + fx(wv.midPct, 1) + "%)";
+  const stopTxt = wv.stopSrc === "−7% 상한"
+    ? "박스 하단이 −7%보다 아래라 −7% 칼 손절을 먼저 적용했어."
+    : "소파동 박스 하단 지지에서 1.5% 여유를 둔 값이야.";
+  return head +
+    '<div class="kv">' +
+      '<div><span>소파동 폭</span><b>' + fx(wv.swingPct, 1) + '% · ' + esc(wv.kind) + '</b></div>' +
+      '<div><span>소파동 박스</span><b>' + won(wv.boxLo) + ' ~ ' + won(wv.boxHi) + '원</b></div>' +
+      '<div><span>중파동</span><b>' + esc(midTxt) + '</b></div>' +
+      '<div><span>파동 손절선</span><b class="down">' + won(wv.stop) + '원 ' + pct(wv.stopPct) + '</b></div>' +
+      '<div><span>−7% 상한</span><b>' + won(wv.stop7) + '원' + (wv.stopSrc === "−7% 상한" ? ' · 적용' : '') + '</b></div>' +
+      '<div><span>목표 1차 (파동)</span><b class="up">' + won(wv.target1) + '원 ' + pct(wv.target1Pct) + '</b></div>' +
+      '<div><span>목표 2차 (중파동)</span><b class="up">' + won(wv.target2) + '원 ' + pct(wv.target2Pct) + '</b></div>' +
+      '<div><span>수익비 R:R</span><b>' + rrTxt + rr2Txt + '</b></div>' +
+    '</div>' +
+    '<div class="tsum">손절 ' + won(wv.stop) + '원(' + esc(wv.stopSrc) + '): ' + stopTxt +
+      ' 위험 ' + fx(risk, 0) + '원에 1차 기대 ' + fx(wv.target1 - wv.price, 0) + '원 · 2차 ' + fx(wv.target2 - wv.price, 0) + '원이야.' +
+      (wv.refOpen ? ' 기준봉(' + String(wv.refDate).slice(5) + ') 시가 ' + won(wv.refOpen) + '원도 손절 후보야.' : '') + '</div>' +
+    (wv.gap
+      ? '<div class="tsum" style="color:' + (wv.gap.held ? "var(--teal)" : "var(--amber)") + '">⚡ 소파동 갭돌파 — ' + String(wv.gap.date).slice(5) + ' ' + esc(wv.gap.kind) +
+        '으로 직전 20봉 고점 ' + won(wv.gap.prevHi) + '원' +
+        (wv.gap.kind === "갭" ? '(' + pct(wv.gap.gapPct) + ' 시가 갭)' : '(몸통 ' + pct(wv.gap.bodyPct) + ')') +
+        ' 돌파 · 거래량 ' + (wv.gap.volRatio == null ? '—' : fx(wv.gap.volRatio, 1) + '배') + ' — ' +
+        (wv.gap.held ? '지금도 그 위에서 버티는 중이야.' : '지금은 그 아래로 밀려 돌파가 실패한 자리야.') + '</div>'
+      : '<div class="tsum" style="color:var(--muted)">⚡ 최근 10거래일에는 소파동 상단(직전 20봉 고점)을 갭이나 강한 양봉으로 뚫은 자리가 없어 — 아직 박스 안이야.</div>') +
+    '<div class="tsum" style="color:' + (zn.absorb ? "var(--teal)" : "var(--muted)") + '">' + esc(zoneHTML(zn)) + '</div>' +
+    '<div class="note">소파동 = 이 종목이 20일 동안 흔드는 박스 폭(위아래 15% 이하면 정상, 그보다 크면 변동성주). 목표 1차는 그 박스 높이만큼 위, 2차는 중파동(30% 이상 박스) 상단이야. 손절은 박스 하단 지지를 1.5% 여유 두고 잡되 −7%를 넘기지 않아 — 파동이 커서 지지가 멀면 −7% 칼 손절이 먼저 걸려. 윗꼬리는 앞 매물대를 절반 이상 찌르고 내려온 것만 매물 소화로 보고, 못 닿고 빠진 꼬리는 없는 신호로 봐.</div>' +
+  '</div>';
+}
+
 /* ── 수급 40% (0~100) ──
    RS 35 + 눌림 거래량 25(눌림 절반 +3 · 이탈 물량 −3) + 매집봉 빈도 12 + 매집 거래량 강도 8
    + 매집봉 3배·3회·60거래일 10 + 손바뀜 돌파 10 + 도지 전환 2 − 위험경고(전저점 이탈 포함) + 지분 */
@@ -2288,7 +2552,7 @@ const CHART_BB_COLOR = "#7f93b8";
 const chartState = {
   byCode: {}, status: "idle", fetchedAt: null, error: null,
   code: null, row: null, data: null, guide: {},
-  days: 120, on: { ma112: true, ma224: true, ma448: true, bb: false, guide: true },
+  days: 120, on: { ma112: true, ma224: true, ma448: true, bb: false, guide: true, wave: true },
   hover: null, geom: null
 };
 const chartCode = (code) => String(code == null ? "" : code).replace(/[^0-9]/g, "").padStart(6, "0");
@@ -2361,6 +2625,8 @@ async function syncChart() {
     jbnCache.clear();
     boxCache.clear();
     volCache.clear();
+    waveCache.clear();
+    zoneCache.clear();
     renderHero();
     renderReco();
     renderJournal();
@@ -2393,7 +2659,7 @@ function marketStatusText() {
 }
 
 function chartChipColor(k) {
-  return k === "guide" ? "#eef0f3" : k === "bb" ? CHART_BB_COLOR : (CHART_MA[k] ? CHART_MA[k].c : "#eef0f3");
+  return k === "guide" ? "#eef0f3" : k === "bb" ? CHART_BB_COLOR : k === "wave" ? "#4fbfa0" : (CHART_MA[k] ? CHART_MA[k].c : "#eef0f3");
 }
 function chartChip(k, label) {
   const on = !!chartState.on[k];
@@ -2411,7 +2677,7 @@ function chartCardHTML(r) {
     : "";
   const chips = has
     ? '<div class="chart-chips">' + chartChip("ma112", "112선") + chartChip("ma224", "224선") + chartChip("ma448", "448선") +
-      chartChip("bb", "볼린저(20,2)") + chartChip("guide", "매수·손절선") + '</div>'
+      chartChip("bb", "볼린저(20,2)") + chartChip("guide", "매수·손절선") + chartChip("wave", "파동·매물대") + '</div>'
     : "";
   let body;
   if (!has) {
@@ -2427,11 +2693,16 @@ function chartCardHTML(r) {
         '<span><i style="background:#6f9be8"></i>음봉</span>' +
         '<span><i style="background:#d8a44b"></i>매집봉(20일 평균 2배↑)</span>' +
         (chartState.on.bb ? '<span><i style="background:' + CHART_BB_COLOR + '"></i>볼린저(20,2)</span>' : '') +
+        (chartState.on.wave ? '<span><i style="background:#4fbfa0"></i>파동 손절·목표</span>' +
+          '<span><i style="background:#d8a44b"></i>매물대</span>' : '') +
       '</div>';
   }
   const win = has ? bars.slice(Math.max(0, bars.length - chartState.days)) : [];
+  const wv = has ? waveOf(r) : null;
   const sub = has ? '최근 ' + win.length + '거래일 · ' + esc(win[0].d) + ' ~ ' + esc(win[win.length - 1].d) +
-    ' · 종가 ' + won(win[win.length - 1].c) + '원' : '시트 차트데이터 탭 일봉';
+    ' · 종가 ' + won(win[win.length - 1].c) + '원' +
+    (wv && wv.ok && wv.rr1 != null ? ' · R:R 1 : ' + wv.rr1.toFixed(1) + (wv.rr2 != null ? ' / ' + wv.rr2.toFixed(1) : '') : '')
+    : '시트 차트데이터 탭 일봉';
   return '<div class="chart-head"><h3>일봉 차트</h3>' + period + '</div>' +
     '<p class="hint">' + sub + '</p>' + chips + body;
 }
@@ -2451,6 +2722,8 @@ function mountChart(r) {
   chartState.code = chartCode(r.code);
   chartState.data = barsFor(r);
   chartState.guide = { buy1: r.buy1, buy2: r.buy2, stop: r.stop, price: r.price };
+  chartState.wave = waveOf(r);
+  chartState.zone = zoneOf(r);
   chartState.hover = null;
   chartState.geom = null;
   if (!cv || !chartState.data || !chartState.data.length) return;
@@ -2531,6 +2804,8 @@ function drawChart() {
   });
   const on = chartState.on;
   const guide = chartState.guide || {};
+  const wv = (chartState.wave && chartState.wave.ok) ? chartState.wave : null;
+  const zn = (chartState.zone && chartState.zone.ok) ? chartState.zone : null;
   /* 볼린저밴드(20,2) — 켰을 때만 최근 종가로 계산 */
   let bbAll = null;
   if (on.bb) {
@@ -2562,6 +2837,7 @@ function drawChart() {
     if (bbView && bbView[i]) vals.push(bbView[i].up, bbView[i].lo);
   });
   if (on.guide) [guide.buy1, guide.buy2, guide.stop, guide.price].forEach(v => { if (v) vals.push(v); });
+  if (on.wave && wv) [wv.stop, wv.target1, wv.boxLo, wv.boxHi].forEach(v => { if (v) vals.push(v); });
   let hi = Math.max.apply(null, vals), lo = Math.min.apply(null, vals);
   if (!isFinite(hi) || !isFinite(lo) || hi <= lo) { hi = lo + 1; }
   const padV = (hi - lo) * 0.05;
@@ -2586,6 +2862,50 @@ function drawChart() {
   }
   ctx.strokeStyle = "rgba(255,255,255,.10)";
   ctx.beginPath(); ctx.moveTo(padL, Math.round(volBase) + 0.5); ctx.lineTo(padL + plotW, Math.round(volBase) + 0.5); ctx.stroke();
+
+  /* v1.13.0 파동 박스 · 매물대 띠 — 가격 영역 안에서만 그린다 */
+  if (on.wave && wv) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(padL, padT, plotW, priceH); ctx.clip();
+    const bx0 = Math.max(padL, xOf(Math.max(0, wv.bi0 - start)) - step / 2);
+    const bx1 = Math.min(padL + plotW, xOf(Math.min(n - 1, wv.bi1 - start)) + step / 2);
+    if (bx1 > bx0 + 1) {
+      const yTop = yOf(wv.boxHi), yBot = yOf(wv.boxLo);
+      ctx.fillStyle = "rgba(79,191,160,.055)";
+      ctx.fillRect(bx0, yTop, bx1 - bx0, Math.max(1, yBot - yTop));
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(79,191,160,.32)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(bx0, Math.round(yTop) + 0.5); ctx.lineTo(bx1, Math.round(yTop) + 0.5); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(bx0, Math.round(yBot) + 0.5); ctx.lineTo(bx1, Math.round(yBot) + 0.5); ctx.stroke();
+      ctx.setLineDash([]);
+      if (bx1 - bx0 > 48) {
+        ctx.fillStyle = "rgba(79,191,160,.72)";
+        ctx.font = "8.5px " + font;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText("소파동", bx0 + 3, yTop - 2);
+      }
+    }
+    if (zn) {
+      const zTop = yOf(zn.top), zBot = yOf(zn.bot);
+      if (zBot > padT && zTop < padT + priceH) {
+        ctx.fillStyle = "rgba(216,164,75,.05)";
+        ctx.fillRect(padL, zTop, plotW, Math.max(1, zBot - zTop));
+        ctx.setLineDash([2, 4]);
+        ctx.strokeStyle = "rgba(216,164,75,.42)";
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(padL, Math.round(zTop) + 0.5); ctx.lineTo(padL + plotW, Math.round(zTop) + 0.5); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "rgba(216,164,75,.6)";
+        ctx.font = "8.5px " + font;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "bottom";
+        ctx.fillText("매물대", padL + plotW - 3, zTop - 2);
+      }
+    }
+    ctx.restore();
+  }
 
   /* 거래량 */
   const vmax = Math.max.apply(null, view.map(b => b.v || 0)) || 1;
@@ -2617,6 +2937,22 @@ function drawChart() {
     if (bw <= 2) { ctx.fillRect(Math.round(x), top, 1, hgt); }
     else { ctx.fillRect(x - bw / 2, top, bw, hgt); }
   });
+
+  /* v1.13.0 매물대 찌른 윗꼬리 표시 — 금색이면 절반 이상 찔러 매물 소화, 회색이면 못 닿음 */
+  if (on.wave && zn && zn.wicks && zn.wicks.length) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(padL, padT, plotW, priceH); ctx.clip();
+    zn.wicks.forEach(w => {
+      const vi = w.i - start;
+      if (vi < 0 || vi >= n) return;
+      const abs = w.type === "absorb" || w.type === "break";
+      ctx.beginPath();
+      ctx.arc(xOf(vi), yOf(w.high) - 4, abs ? 2.3 : 1.4, 0, Math.PI * 2);
+      ctx.fillStyle = abs ? "rgba(216,164,75,.95)" : "rgba(125,133,143,.5)";
+      ctx.fill();
+    });
+    ctx.restore();
+  }
 
   /* 볼린저밴드(20,2) — 얇은 세 줄 */
   if (on.bb && bbView) {
@@ -2686,6 +3022,45 @@ function drawChart() {
       ctx.fillStyle = x.c;
       ctx.fillText(label, padL + plotW + 4, y);
     });
+  }
+
+  /* v1.13.0 파동 비례 손절·목표선 — 라벨은 왼쪽 안쪽(가이드 라벨 열과 안 겹치게) */
+  if (on.wave && wv) {
+    const dyn = [];
+    if (wv.stop) dyn.push({ v: wv.stop, c: "#e0726f", t: "파동손절", pv: wv.stopPct, dash: [2, 3] });
+    if (wv.target1) dyn.push({ v: wv.target1, c: "#4fbfa0", t: "목표1", pv: wv.target1Pct, dash: [2, 3] });
+    if (wv.target2) dyn.push({ v: wv.target2, c: "rgba(79,191,160,.6)", t: "목표2", pv: wv.target2Pct, dash: [2, 6] });
+    dyn.forEach(x => {
+      const y = Math.round(yOf(x.v)) + 0.5;
+      ctx.setLineDash(x.dash);
+      ctx.strokeStyle = x.c;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    ctx.font = "8.5px " + font;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    dyn.forEach(x => {
+      const y = yOf(x.v);
+      if (y < padT + 6 || y > padT + priceH - 3) return;
+      const label = x.t + " " + won(x.v) + (x.pv == null ? "" : " " + pct(x.pv));
+      const wp = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(23,26,30,.84)";
+      ctx.fillRect(padL + 2, y - 6, wp + 6, 12);
+      ctx.fillStyle = x.c;
+      ctx.fillText(label, padL + 5, y);
+    });
+    if (wv.rr1 != null) {
+      const txt = "R:R 1 : " + wv.rr1.toFixed(1) + (wv.rr2 != null ? " (2차 " + wv.rr2.toFixed(1) + ")" : "");
+      ctx.font = "9px " + font;
+      const w2 = ctx.measureText(txt).width;
+      ctx.fillStyle = "rgba(79,191,160,.12)";
+      ctx.fillRect(padL + 2, padT + 1, w2 + 8, 14);
+      ctx.fillStyle = "#4fbfa0";
+      ctx.textAlign = "left";
+      ctx.fillText(txt, padL + 6, padT + 8);
+    }
   }
 
   /* 날짜 축 */
@@ -3578,6 +3953,7 @@ function openDetail(key) {
       '<p class="hint" style="margin:10px 2px 0">매집봉 3배 = 양봉이면서 거래량이 직전 20일 평균의 3배 이상인 날(224선 ±12% 이내) · 손바뀜 돌파 = 돌파봉 거래량이 20일 평균 2배이면서 앞 60봉 최대 거래량을 넘은 경우 · 눌림 절반 = 음봉 거래량이 전일 절반·20일 평균 70% 이하로 마른 날.</p>' +
     '</div>' +
     '<div class="card chartcard" id="chartCard" style="margin:12px 0">' + chartCardHTML(r) + '</div>' +
+    waveCardHTML(r) +
     '<div class="card" style="margin:12px 0">' +
       '<h3>세력선 지도</h3>' +
       '<p class="hint">현재가가 112·224·448선 사이 어디에 있는지. 초록 띠는 세 선이 겹친 구간.</p>' +
